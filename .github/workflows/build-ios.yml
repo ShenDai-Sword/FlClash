@@ -70,7 +70,7 @@ jobs:
             -o ../ios/Frameworks/Mobile.xcframework \
             ./mobile
 
-      - name: Apply Bundle ID and App Group placeholders
+      - name: Apply Bundle ID, App Group & Bridging Header
         run: |
           BUNDLE_ID="${{ inputs.bundle_id }}"
           APP_GROUP="${{ inputs.app_group }}"
@@ -88,15 +88,33 @@ jobs:
             sed -i '' "s|15.0|${MIN_IOS}|g" "$f"
           done
 
-      - name: Flutter pub get & generate iOS xcconfig
+          # Create Swift-ObjC bridging header & placeholder registrant so XcodeGen includes them
+          cat << 'EOF' > ios/Runner/Runner-Bridging-Header.h
+          #import "GeneratedPluginRegistrant.h"
+          EOF
+          touch ios/Runner/GeneratedPluginRegistrant.h ios/Runner/GeneratedPluginRegistrant.m
+
+          # Ensure SWIFT_OBJC_BRIDGING_HEADER is present in ios/project.yml
+          if ! grep -q "SWIFT_OBJC_BRIDGING_HEADER" ios/project.yml; then
+            sed -i '' 's|INFOPLIST_FILE: Runner/Info.plist|INFOPLIST_FILE: Runner/Info.plist\n        SWIFT_OBJC_BRIDGING_HEADER: Runner/Runner-Bridging-Header.h|' ios/project.yml
+          fi
+
+      - name: Flutter pub get
         run: |
           flutter pub get
-          flutter build ios --release --no-codesign --config-only
 
-      - name: Generate Xcode project with XcodeGen & install Pods
+      - name: Generate Xcode project with XcodeGen
         working-directory: ios
         run: |
           xcodegen generate
+
+      - name: Generate Flutter iOS xcconfig & Plugin Registrant
+        run: |
+          flutter build ios --release --no-codesign --config-only
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: |
           pod install --repo-update
 
       - name: Build unsigned Runner.app (with PacketTunnel.appex)
