@@ -1,0 +1,126 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Main App Bundle ID (must match your signing certificate)'
+        required: true
+        default: 'com.follow.clash'
+      app_group:
+        description: 'App Group ID (usually group.<bundle_id>)'
+        required: true
+        default: 'group.com.follow.clash'
+      min_ios_version:
+        description: 'Minimum iOS Deployment Target'
+        required: true
+        default: '15.0'
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+  GO_VERSION: '1.27.1'
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Rust iOS target
+        run: |
+          rustup target add aarch64-apple-ios
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install XcodeGen & CocoaPods tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+          "$(go env GOPATH)/bin/gomobile" init
+
+      - name: Build Go Core as Mobile.xcframework
+        working-directory: core
+        run: |
+          mkdir -p ../ios/Frameworks
+          tags="$(sed -n 's/^tags: *//p' ../build_config.yaml)"
+          gomobile bind \
+            -target=ios/arm64 \
+            -iosversion="${{ inputs.min_ios_version }}" \
+            -tags="$tags" \
+            -ldflags="-w -s" \
+            -o ../ios/Frameworks/Mobile.xcframework \
+            ./mobile
+
+      - name: Apply Bundle ID and App Group placeholders
+        run: |
+          BUNDLE_ID="${{ inputs.bundle_id }}"
+          APP_GROUP="${{ inputs.app_group }}"
+          MIN_IOS="${{ inputs.min_ios_version }}"
+          for f in \
+            ios/project.yml \
+            ios/Podfile \
+            ios/Runner/Info.plist \
+            ios/Runner/Runner.entitlements \
+            ios/Runner/IosServicePlugin.swift \
+            ios/PacketTunnel/PacketTunnel.entitlements \
+            ios/PacketTunnel/PacketTunnelProvider.swift; do
+            sed -i '' "s|__BUNDLE_ID__|${BUNDLE_ID}|g" "$f"
+            sed -i '' "s|__APP_GROUP_ID__|${APP_GROUP}|g" "$f"
+            sed -i '' "s|15.0|${MIN_IOS}|g" "$f"
+          done
+
+      - name: Flutter pub get & generate iOS xcconfig
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --config-only
+
+      - name: Generate Xcode project with XcodeGen & install Pods
+        working-directory: ios
+        run: |
+          xcodegen generate
+          pod install --repo-update
+
+      - name: Build unsigned Runner.app (with PacketTunnel.appex)
+        run: |
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/ios_derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/ios_derived/Build/Products/Release-iphoneos/FlClash.app build/ipa/Payload/
+          cd build/ipa
+          zip -r -y ../FlClash-0.9.5-ios-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-0.9.5-ios-unsigned-ipa
+          path: build/FlClash-0.9.5-ios-unsigned.ipa
