@@ -38,6 +38,10 @@ class System {
 
   bool get isAndroid => Platform.isAndroid;
 
+  bool get isIOS => Platform.isIOS;
+
+  bool get isMobile => isAndroid || isIOS;
+
   bool get isLinux => Platform.isLinux;
 
   bool get isTV => _isTV;
@@ -49,6 +53,9 @@ class System {
       final info = await app!.getDeviceInfo();
       _isTV = info.isTelevision;
       return info.sdkInt;
+    }
+    if (isIOS) {
+      return 16;
     }
     return rust_api.osMajorVersion();
   }
@@ -195,7 +202,7 @@ class System {
   }
 
   Future<AuthorizeCode> authorizeCore() async {
-    if (system.isAndroid) {
+    if (system.isMobile) {
       return AuthorizeCode.error;
     }
     if (system.isWindows) {

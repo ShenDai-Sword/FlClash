@@ -1,0 +1,89 @@
+name: Runner
+options:
+  bundleIdPrefix: com.follow
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+configs:
+  Debug: debug
+  Profile: release
+  Release: release
+
+configFiles:
+  Debug: Flutter/Debug.xcconfig
+  Profile: Flutter/Release.xcconfig
+  Release: Flutter/Release.xcconfig
+
+targets:
+  Runner:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Runner
+        excludes:
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: __BUNDLE_ID__
+        PRODUCT_NAME: FlClash
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: Runner/Runner.entitlements
+        INFOPLIST_FILE: Runner/Info.plist
+        ENABLE_BITCODE: NO
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: YES
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Frameworks"
+          - "$(PROJECT_DIR)/Flutter"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+      - framework: Frameworks/Mobile.xcframework
+        embed: true
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
+    preBuildScripts:
+      - name: Run Flutter Build Script
+        script: /bin/sh "$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh" build
+    postBuildScripts:
+      - name: Thin Binary
+        script: /bin/sh "$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh" embed_and_thin
+
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: PacketTunnel
+        excludes:
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: __BUNDLE_ID__.PacketTunnel
+        PRODUCT_NAME: PacketTunnel
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        INFOPLIST_FILE: PacketTunnel/Info.plist
+        ENABLE_BITCODE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Frameworks"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+    dependencies:
+      - framework: Frameworks/Mobile.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd

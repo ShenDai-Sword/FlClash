@@ -153,6 +153,14 @@ class Service {
     return await methodChannel.invokeMethod<bool>('shutdown') ?? true;
   }
 
+  Future<String?> getAppGroupPath() async {
+    try {
+      return await methodChannel.invokeMethod<String>('getAppGroupPath');
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<DateTime?> getRunTime() async {
     final ms = await methodChannel.invokeMethod<int>('getRunTime') ?? 0;
     if (ms == 0) {
@@ -174,4 +182,4 @@ class Service {
   }
 }
 
-Service? get service => system.isAndroid ? Service() : null;
+Service? get service => system.isMobile ? Service() : null;

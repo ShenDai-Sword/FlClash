@@ -102,7 +102,7 @@ func handleDecryptConfig(params DecryptConfigParams) (string, error) {
 
 // mihomo writes the NTP time with settimeofday, which Android's app seccomp
 // policy answers by killing the process rather than with EPERM.
-var systemTimeWritable = runtime.GOOS != "android"
+var systemTimeWritable = runtime.GOOS != "android" && runtime.GOOS != "ios"
 
 func loadConfig(path string) (*config.Config, error) {
 	buf, err := os.ReadFile(path)

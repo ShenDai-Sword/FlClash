@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/plugins/service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
@@ -40,8 +41,22 @@ class AppPath {
     await Future.wait([_dataDir.value, _downloadDir.value, _tempDir.value]);
   }
 
+  static Future<Directory> _resolveDataDirectory() async {
+    if (system.isIOS) {
+      final groupPath = await service?.getAppGroupPath();
+      if (groupPath != null && groupPath.isNotEmpty) {
+        final dir = Directory(join(groupPath, 'FlClash'));
+        if (!await dir.exists()) {
+          await dir.create(recursive: true);
+        }
+        return dir;
+      }
+    }
+    return supportDirectory();
+  }
+
   void _bind() {
-    _dataDir = ResolveOnce(supportDirectory);
+    _dataDir = ResolveOnce(_resolveDataDirectory);
     _downloadDir = ResolveOnce(downloadDirectory);
     _tempDir = ResolveOnce(temporaryDirectory);
     cacheDirectory().then(cacheDir.complete);
