@@ -36,6 +36,7 @@ jobs:
 
       - name: Setup Rust iOS target, enable rquickjs bindgen & fix libc 0.2.190
         run: |
+          MIN_IOS="${{ inputs.min_ios_version }}"
           python3 - << 'PY'
           # 1. Add aarch64-apple-ios to rust-toolchain.toml
           tc_path = "plugins/rust_api/rust/rust-toolchain.toml"
@@ -58,11 +59,22 @@ jobs:
                   f.write(cargo)
           PY
 
-          # 3. Install pinned Rust toolchain for aarch64-apple-ios
+          # 3. Force iOS deployment target via .cargo/config.toml so sanitized build hooks keep it
+          mkdir -p plugins/rust_api/rust/.cargo
+          cat << EOF > plugins/rust_api/rust/.cargo/config.toml
+          [env]
+          IPHONEOS_DEPLOYMENT_TARGET = { value = "${MIN_IOS}", force = true }
+          CFLAGS_aarch64_apple_ios = { value = "-miphoneos-version-min=${MIN_IOS}", force = true }
+
+          [target.aarch64-apple-ios]
+          rustflags = ["-C", "link-arg=-miphoneos-version-min=${MIN_IOS}"]
+          EOF
+
+          # 4. Install pinned Rust toolchain for aarch64-apple-ios
           RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
           rustup toolchain install "$RUST_CHANNEL" --target aarch64-apple-ios
 
-          # 4. Upgrade libc 0.2.190 -> 0.2.191 (restores iOS dyld bindings for backtrace)
+          # 5. Upgrade libc 0.2.190 -> 0.2.191 (restores iOS dyld bindings for backtrace)
           cargo +"$RUST_CHANNEL" update --manifest-path plugins/rust_api/rust/Cargo.toml -p libc --precise 0.2.191
 
       - name: Setup Flutter
