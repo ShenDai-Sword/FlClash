@@ -151,6 +151,106 @@ jobs:
             -o ../ios/Frameworks/Mobile.xcframework \
             ./mobile
 
+      - name: Generate iOS AppIcon, LaunchScreen & Fix AppDelegate Window
+        run: |
+          # 1. Fix AppDelegate.swift so UIWindow + FlutterViewController actually boot on launch
+          cat << 'SWIFT' > ios/Runner/AppDelegate.swift
+          import UIKit
+          import Flutter
+
+          @main
+          @objc class AppDelegate: FlutterAppDelegate {
+              private var servicePlugin: IosServicePlugin?
+              private var flutterEngine: FlutterEngine?
+
+              override func application(
+                  _ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+              ) -> Bool {
+                  let engine = FlutterEngine(name: "io.flclash.engine")
+                  engine.run()
+                  GeneratedPluginRegistrant.register(with: engine)
+
+                  let controller = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
+                  self.servicePlugin = IosServicePlugin(messenger: controller.binaryMessenger)
+                  self.flutterEngine = engine
+
+                  let window = UIWindow(frame: UIScreen.main.bounds)
+                  window.rootViewController = controller
+                  window.makeKeyAndVisible()
+                  self.window = window
+
+                  return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+              }
+          }
+          SWIFT
+
+          # 2. Generate minimal LaunchScreen.storyboard for full native iPhone 8 Plus resolution
+          cat << 'STORYBOARD' > ios/Runner/LaunchScreen.storyboard
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <device id="retina5_5" orientation="portrait" appearance="light"/>
+              <dependencies>
+                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="21505"/>
+              </dependencies>
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="414" height="736"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <color key="backgroundColor" systemColor="systemBackgroundColor"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+              <resources>
+                  <systemColor name="systemBackgroundColor">
+                      <color white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
+                  </systemColor>
+              </resources>
+          </document>
+          STORYBOARD
+
+          # 3. Generate iOS AppIcon.appiconset from existing 1024x1024 FlClash icon
+          ICON_SRC="macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_1024.png"
+          if [ ! -f "$ICON_SRC" ]; then
+            ICON_SRC="assets/images/icon.png"
+          fi
+          ICON_DIR="ios/Runner/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON_DIR"
+          cat << 'JSON' > ios/Runner/Assets.xcassets/Contents.json
+          {
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          JSON
+          sips -z 120 120 "$ICON_SRC" --out "$ICON_DIR/Icon-60@2x.png"
+          sips -z 180 180 "$ICON_SRC" --out "$ICON_DIR/Icon-60@3x.png"
+          sips -z 152 152 "$ICON_SRC" --out "$ICON_DIR/Icon-76@2x.png"
+          sips -z 167 167 "$ICON_SRC" --out "$ICON_DIR/Icon-83.5@2x.png"
+          sips -z 1024 1024 "$ICON_SRC" --out "$ICON_DIR/Icon-1024.png"
+          cat << 'JSON' > "$ICON_DIR/Contents.json"
+          {
+            "images" : [
+              { "filename" : "Icon-60@2x.png", "idiom" : "iphone", "scale" : "2x", "size" : "60x60" },
+              { "filename" : "Icon-60@3x.png", "idiom" : "iphone", "scale" : "3x", "size" : "60x60" },
+              { "filename" : "Icon-76@2x.png", "idiom" : "ipad", "scale" : "2x", "size" : "76x76" },
+              { "filename" : "Icon-83.5@2x.png", "idiom" : "ipad", "scale" : "2x", "size" : "83.5x83.5" },
+              { "filename" : "Icon-1024.png", "idiom" : "ios-marketing", "scale" : "1x", "size" : "1024x1024" }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          JSON
+
       - name: Apply Bundle ID, App Group, Scheme & Static Framework Fixes
         run: |
           BUNDLE_ID="${{ inputs.bundle_id }}"
@@ -169,7 +269,7 @@ jobs:
             sed -i '' "s|15.0|${MIN_IOS}|g" "$f"
           done
 
-          # Fix static Mobile.xcframework embed=false, bridging header & Runner scheme in ios/project.yml
+          # Fix static Mobile.xcframework embed=false, AppIcon, bridging header & Runner scheme in ios/project.yml
           python3 - << 'PY'
           with open("ios/project.yml", "r", encoding="utf-8") as f:
               text = f.read()
@@ -180,7 +280,13 @@ jobs:
           if "SWIFT_OBJC_BRIDGING_HEADER" not in text:
               text = text.replace(
                   "INFOPLIST_FILE: Runner/Info.plist",
-                  "INFOPLIST_FILE: Runner/Info.plist\n        SWIFT_OBJC_BRIDGING_HEADER: Runner/Runner-Bridging-Header.h",
+                  "INFOPLIST_FILE: Runner/Info.plist\n        SWIFT_OBJC_BRIDGING_HEADER: Runner/Runner-Bridging-Header.h\n        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
+                  1,
+              )
+          elif "ASSETCATALOG_COMPILER_APPICON_NAME" not in text:
+              text = text.replace(
+                  "INFOPLIST_FILE: Runner/Info.plist",
+                  "INFOPLIST_FILE: Runner/Info.plist\n        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
                   1,
               )
           if "\nschemes:" not in text and not text.startswith("schemes:"):
