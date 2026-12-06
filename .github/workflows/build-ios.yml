@@ -34,10 +34,15 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Setup Rust iOS target, enable rquickjs bindgen & fix libc 0.2.190
+      - name: Setup Rust iOS target, enable rquickjs bindgen & fix iOS deployment target
         run: |
           MIN_IOS="${{ inputs.min_ios_version }}"
+          export MIN_IOS
           python3 - << 'PY'
+          import os
+
+          min_ios = os.environ["MIN_IOS"]
+
           # 1. Add aarch64-apple-ios to rust-toolchain.toml
           tc_path = "plugins/rust_api/rust/rust-toolchain.toml"
           with open(tc_path, "r", encoding="utf-8") as f:
@@ -57,18 +62,47 @@ jobs:
               cargo = cargo.replace(old_cfg, new_cfg, 1)
               with open(cargo_path, "w", encoding="utf-8") as f:
                   f.write(cargo)
+
+          # 3. Inject iOS deployment target & flags directly in plugins/rust_api/hook/build.dart
+          hook_path = "plugins/rust_api/hook/build.dart"
+          with open(hook_path, "r", encoding="utf-8") as f:
+              hook = f.read()
+          if "_iosEnvironment(" not in hook:
+              old_block = """      extraCargoEnvironmentVariables: {
+        ..._bindgenEnvironment(input),
+        ..._trimmedPathEnvironment(input),
+      },"""
+              new_block = """      extraCargoEnvironmentVariables: _iosEnvironment(input, {
+        ..._bindgenEnvironment(input),
+        ..._trimmedPathEnvironment(input),
+      }),"""
+              assert old_block in hook, "extraCargoEnvironmentVariables block not found in build.dart"
+              hook = hook.replace(old_block, new_block, 1)
+              hook += f"""
+          Map<String, String> _iosEnvironment(
+            BuildInput input,
+            Map<String, String> base,
+          ) {{
+            if (!input.config.buildCodeAssets || input.config.code.targetOS != OS.iOS) {{
+              return base;
+            }}
+            final merged = Map<String, String>.from(base);
+            merged['IPHONEOS_DEPLOYMENT_TARGET'] = '{min_ios}';
+            const rfKey = 'CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS';
+            merged[rfKey] =
+                '${{merged[rfKey] ?? ''}} -C link-arg=-miphoneos-version-min={min_ios}'.trim();
+            for (final k in const [
+              'CFLAGS_aarch64_apple_ios',
+              'CXXFLAGS_aarch64_apple_ios',
+            ]) {{
+              merged[k] = '${{merged[k] ?? ''}} -miphoneos-version-min={min_ios}'.trim();
+            }}
+            return merged;
+          }}
+          """
+              with open(hook_path, "w", encoding="utf-8") as f:
+                  f.write(hook)
           PY
-
-          # 3. Force iOS deployment target via .cargo/config.toml so sanitized build hooks keep it
-          mkdir -p plugins/rust_api/rust/.cargo
-          cat << EOF > plugins/rust_api/rust/.cargo/config.toml
-          [env]
-          IPHONEOS_DEPLOYMENT_TARGET = { value = "${MIN_IOS}", force = true }
-          CFLAGS_aarch64_apple_ios = { value = "-miphoneos-version-min=${MIN_IOS}", force = true }
-
-          [target.aarch64-apple-ios]
-          rustflags = ["-C", "link-arg=-miphoneos-version-min=${MIN_IOS}"]
-          EOF
 
           # 4. Install pinned Rust toolchain for aarch64-apple-ios
           RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
@@ -205,7 +239,6 @@ jobs:
       - name: Build unsigned Runner.app (with PacketTunnel.appex)
         run: |
           export IPHONEOS_DEPLOYMENT_TARGET="${{ inputs.min_ios_version }}"
-          export CFLAGS_aarch64_apple_ios="-miphoneos-version-min=${{ inputs.min_ios_version }}"
           export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=${{ inputs.min_ios_version }}"
           xcodebuild \
