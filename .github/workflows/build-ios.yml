@@ -34,7 +34,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Setup Rust iOS target, enable rquickjs bindgen & patch Dart iOS platform checks
+      - name: Setup Rust iOS target, enable rquickjs bindgen & patch Dart iOS features
         run: |
           MIN_IOS="${{ inputs.min_ios_version }}"
           export MIN_IOS
@@ -138,13 +138,101 @@ jobs:
           )
           with open(setup_path, "w", encoding="utf-8") as f:
               f.write(setup_txt)
+
+          # 6. Add getHideVpnIcon / setHideVpnIcon methods to lib/plugins/service.dart
+          svc_path = "lib/plugins/service.dart"
+          with open(svc_path, "r", encoding="utf-8") as f:
+              svc_txt = f.read()
+          if "getHideVpnIcon(" not in svc_txt:
+              anchor = "  Future<DateTime?> getRunTime() async {"
+              assert anchor in svc_txt, "getRunTime anchor not found in service.dart"
+              add_methods = (
+                  "  Future<bool> getHideVpnIcon() async {\n"
+                  "    try {\n"
+                  "      return await methodChannel.invokeMethod<bool>('getHideVpnIcon') ?? false;\n"
+                  "    } catch (_) {\n"
+                  "      return false;\n"
+                  "    }\n"
+                  "  }\n\n"
+                  "  Future<bool> setHideVpnIcon(bool value) async {\n"
+                  "    try {\n"
+                  "      return await methodChannel.invokeMethod<bool>('setHideVpnIcon', value) ?? false;\n"
+                  "    } catch (_) {\n"
+                  "      return false;\n"
+                  "    }\n"
+                  "  }\n\n"
+              )
+              svc_txt = svc_txt.replace(anchor, add_methods + anchor, 1)
+              with open(svc_path, "w", encoding="utf-8") as f:
+                  f.write(svc_txt)
+
+          # 7. Show VpnSections on iOS & add HideVpnIconItem switch in lib/views/config/network.dart
+          net_path = "lib/views/config/network.dart"
+          with open(net_path, "r", encoding="utf-8") as f:
+              net_txt = f.read()
+          if "class HideVpnIconItem" not in net_txt:
+              net_txt = net_txt.replace(
+                  "import 'package:fl_clash/common/common.dart';",
+                  "import 'package:fl_clash/common/common.dart';\nimport 'package:fl_clash/plugins/service.dart';",
+                  1,
+              )
+              net_txt = net_txt.replace(
+                  "        if (system.isAndroid) const VpnSections(),",
+                  "        if (system.isMobile) const VpnSections(),",
+                  1,
+              )
+              net_txt = net_txt.replace(
+                  "        generateSection(items: const [VPNItem()]),",
+                  "        generateSection(items: [const VPNItem(), if (system.isIOS) const HideVpnIconItem()]),",
+                  1,
+              )
+              widget_code = "\n".join([
+                  "",
+                  "class HideVpnIconItem extends StatefulWidget {",
+                  "  const HideVpnIconItem({super.key});",
+                  "",
+                  "  @override",
+                  "  State<HideVpnIconItem> createState() => _HideVpnIconItemState();",
+                  "}",
+                  "",
+                  "class _HideVpnIconItemState extends State<HideVpnIconItem> {",
+                  "  bool _hideVpnIcon = false;",
+                  "",
+                  "  @override",
+                  "  void initState() {",
+                  "    super.initState();",
+                  "    service?.getHideVpnIcon().then((v) {",
+                  "      if (mounted) {",
+                  "        setState(() => _hideVpnIcon = v);",
+                  "      }",
+                  "    });",
+                  "  }",
+                  "",
+                  "  @override",
+                  "  Widget build(BuildContext context) {",
+                  "    return ListItem.toggle(",
+                  "      title: const Text('隐藏状态栏 VPN 图标'),",
+                  "      subtitle: const Text('采用分段路由与网络切换重刷策略隐藏 iOS 状态栏 VPN 标志，切换后重启 VPN 生效'),",
+                  "      value: _hideVpnIcon,",
+                  "      onChanged: (value) async {",
+                  "        setState(() => _hideVpnIcon = value);",
+                  "        await service?.setHideVpnIcon(value);",
+                  "      },",
+                  "    );",
+                  "  }",
+                  "}",
+                  "",
+              ])
+              net_txt += widget_code
+              with open(net_path, "w", encoding="utf-8") as f:
+                  f.write(net_txt)
           PY
 
-          # 6. Install pinned Rust toolchain for aarch64-apple-ios
+          # 8. Install pinned Rust toolchain for aarch64-apple-ios
           RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
           rustup toolchain install "$RUST_CHANNEL" --target aarch64-apple-ios
 
-          # 7. Upgrade libc 0.2.190 -> 0.2.191 (restores iOS dyld bindings for backtrace)
+          # 9. Upgrade libc 0.2.190 -> 0.2.191 (restores iOS dyld bindings for backtrace)
           cargo +"$RUST_CHANNEL" update --manifest-path plugins/rust_api/rust/Cargo.toml -p libc --precise 0.2.191
 
       - name: Setup Flutter
@@ -179,9 +267,9 @@ jobs:
             -o ../ios/Frameworks/Mobile.xcframework \
             ./mobile
 
-      - name: Generate Borderless iOS AppIcon, LaunchScreen & Fix AppDelegate Window
+      - name: Generate Borderless iOS AppIcon, LaunchScreen & Updated Swift Bridges
         run: |
-          # 1. Fix AppDelegate.swift so UIWindow + FlutterViewController actually boot on launch
+          # 1. Fix AppDelegate.swift so UIWindow + FlutterViewController boot cleanly
           cat << 'SWIFT' > ios/Runner/AppDelegate.swift
           import UIKit
           import Flutter
@@ -213,7 +301,500 @@ jobs:
           }
           SWIFT
 
-          # 2. Generate minimal LaunchScreen.storyboard for full native iPhone 8 Plus resolution
+          # 2. Update IosServicePlugin.swift with hide_vpn_icon toggle & includeAllNetworks=false
+          cat << 'SWIFT' > ios/Runner/IosServicePlugin.swift
+          import Foundation
+          import Flutter
+          import NetworkExtension
+          import Mobile
+
+          final class IosServicePlugin: NSObject {
+              static let packageName = "com.follow.clash"
+              static let appGroupId = "__APP_GROUP_ID__"
+              static let tunnelBundleId = "__BUNDLE_ID__.PacketTunnel"
+              static let hideVpnIconKey = "hide_vpn_icon"
+
+              private let serviceChannel: FlutterMethodChannel
+              private let coreChannel: FlutterMethodChannel
+              private var vpnManager: NETunnelProviderManager?
+              private var lastCommandRevision: Int = 0
+              private var statusObserver: NSObjectProtocol?
+              private let coreQueue = DispatchQueue(label: "com.follow.clash.ios.core", qos: .userInitiated)
+
+              init(messenger: FlutterBinaryMessenger) {
+                  self.serviceChannel = FlutterMethodChannel(
+                      name: "\(Self.packageName)/service",
+                      binaryMessenger: messenger
+                  )
+                  self.coreChannel = FlutterMethodChannel(
+                      name: "\(Self.packageName)/core",
+                      binaryMessenger: messenger
+                  )
+                  super.init()
+
+                  serviceChannel.setMethodCallHandler { [weak self] call, result in
+                      self?.handleServiceCall(call, result: result)
+                  }
+                  coreChannel.setMethodCallHandler { [weak self] call, result in
+                      self?.handleCoreCall(call, result: result)
+                  }
+
+                  statusObserver = NotificationCenter.default.addObserver(
+                      forName: .NEVPNStatusDidChange,
+                      object: nil,
+                      queue: .main
+                  ) { [weak self] notification in
+                      guard let self = self,
+                            let connection = notification.object as? NEVPNConnection else { return }
+                      if connection.status == .disconnected || connection.status == .invalid {
+                          self.serviceChannel.invokeMethod("stopped", arguments: [
+                              "revision": self.lastCommandRevision,
+                              "failure": NSNull()
+                          ])
+                      }
+                  }
+              }
+
+              deinit {
+                  if let observer = statusObserver {
+                      NotificationCenter.default.removeObserver(observer)
+                  }
+              }
+
+              private func sharedContainerURL() -> URL? {
+                  FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+              }
+
+              private func sharedDefaults() -> UserDefaults? {
+                  UserDefaults(suiteName: Self.appGroupId)
+              }
+
+              private func handleServiceCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+                  switch call.method {
+                  case "getAppGroupPath":
+                      result(sharedContainerURL()?.path ?? "")
+
+                  case "getHideVpnIcon":
+                      result(sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false)
+
+                  case "setHideVpnIcon":
+                      let enabled = (call.arguments as? Bool) ?? false
+                      sharedDefaults()?.set(enabled, forKey: Self.hideVpnIconKey)
+                      sharedDefaults()?.synchronize()
+                      result(true)
+
+                  case "init":
+                      loadOrCreateManager { [weak self] error in
+                          if let error = error {
+                              result(error.localizedDescription)
+                              return
+                          }
+                          MobileSetEventListener(LocalEventBridge(channel: self?.serviceChannel))
+                          result("")
+                      }
+
+                  case "syncState":
+                      if let stateJson = call.arguments as? String,
+                         let dir = sharedContainerURL()?.appendingPathComponent("FlClash", isDirectory: true) {
+                          try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                          let file = dir.appendingPathComponent("shared_state.json")
+                          try? stateJson.write(to: file, atomically: true, encoding: .utf8)
+                      }
+                      result("")
+
+                  case "start":
+                      if let rev = call.arguments as? Int {
+                          lastCommandRevision = rev
+                      }
+                      startTunnel { ok in
+                          result(ok)
+                      }
+
+                  case "stop":
+                      if let rev = call.arguments as? Int {
+                          lastCommandRevision = rev
+                      }
+                      vpnManager?.connection.stopVPNTunnel()
+                      result(true)
+
+                  case "shutdown":
+                      MobileSetEventListener(nil)
+                      result(true)
+
+                  case "getRunTime":
+                      if let manager = vpnManager,
+                         manager.connection.status == .connected,
+                         let connectedDate = manager.connection.connectedDate {
+                          result(Int(connectedDate.timeIntervalSince1970 * 1000))
+                      } else {
+                          result(0)
+                      }
+
+                  default:
+                      result(FlutterMethodNotImplemented)
+                  }
+              }
+
+              private func handleCoreCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+                  guard call.method == "invokeMethod", let payload = call.arguments as? String else {
+                      result(FlutterMethodNotImplemented)
+                      return
+                  }
+
+                  if let session = vpnManager?.connection as? NETunnelProviderSession,
+                     session.status == .connected || session.status == .connecting,
+                     let data = payload.data(using: .utf8) {
+                      do {
+                          try session.sendProviderMessage(data) { responseData in
+                              DispatchQueue.main.async {
+                                  if let responseData = responseData {
+                                      result(FlutterStandardTypedData(bytes: responseData))
+                                  } else {
+                                      result(nil)
+                                  }
+                              }
+                          }
+                          return
+                      } catch {
+                          // Fall through to local in-process core on IPC failure
+                      }
+                  }
+
+                  coreQueue.async {
+                      MobileInvokeMethod(payload, LocalResultBridge(result: result))
+                  }
+              }
+
+              private func loadOrCreateManager(completion: @escaping (Error?) -> Void) {
+                  NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
+                      if let error = error {
+                          completion(error)
+                          return
+                      }
+                      let manager = managers?.first {
+                          ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleId
+                      } ?? NETunnelProviderManager()
+
+                      let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+                      proto.providerBundleIdentifier = Self.tunnelBundleId
+                      proto.serverAddress = "FlClash"
+                      proto.includeAllNetworks = false
+                      if #available(iOS 14.2, *) {
+                          proto.excludeLocalNetworks = true
+                      }
+                      let hideIcon = self?.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
+                      proto.providerConfiguration = [
+                          "appGroupId": Self.appGroupId,
+                          Self.hideVpnIconKey: hideIcon
+                      ]
+                      manager.protocolConfiguration = proto
+                      manager.localizedDescription = "FlClash"
+                      manager.isEnabled = true
+
+                      manager.saveToPreferences { saveError in
+                          if let saveError = saveError {
+                              completion(saveError)
+                              return
+                          }
+                          manager.loadFromPreferences { loadError in
+                              self?.vpnManager = manager
+                              completion(loadError)
+                          }
+                      }
+                  }
+              }
+
+              private func startTunnel(completion: @escaping (Bool) -> Void) {
+                  loadOrCreateManager { [weak self] error in
+                      guard error == nil, let manager = self?.vpnManager else {
+                          completion(false)
+                          return
+                      }
+                      let hideIcon = self?.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
+                      do {
+                          try manager.connection.startVPNTunnel(options: [
+                              "appGroupId": Self.appGroupId as NSObject,
+                              Self.hideVpnIconKey: NSNumber(value: hideIcon)
+                          ])
+                          completion(true)
+                      } catch {
+                          completion(false)
+                      }
+                  }
+              }
+          }
+
+          private final class LocalResultBridge: NSObject, MobileResultHandlerProtocol {
+              private let result: FlutterResult
+              init(result: @escaping FlutterResult) {
+                  self.result = result
+              }
+              func onResult(_ data: Data?) throws {
+                  DispatchQueue.main.async {
+                      if let data = data {
+                          self.result(FlutterStandardTypedData(bytes: data))
+                      } else {
+                          self.result(nil)
+                      }
+                  }
+              }
+          }
+
+          private final class LocalEventBridge: NSObject, MobileResultHandlerProtocol {
+              private weak var channel: FlutterMethodChannel?
+              init(channel: FlutterMethodChannel?) {
+                  self.channel = channel
+              }
+              func onResult(_ data: Data?) throws {
+                  guard let data = data else { return }
+                  DispatchQueue.main.async {
+                      self.channel?.invokeMethod("event", arguments: FlutterStandardTypedData(bytes: data))
+                  }
+              }
+          }
+          SWIFT
+
+          # 3. Update PacketTunnelProvider.swift with anti-leak hide-VPN-icon split routes + path observer
+          cat << 'SWIFT' > ios/PacketTunnel/PacketTunnelProvider.swift
+          import Foundation
+          import NetworkExtension
+          import Mobile
+          import os
+
+          final class PacketTunnelProvider: NEPacketTunnelProvider {
+              private let appGroupId = "__APP_GROUP_ID__"
+              private let hideVpnIconKey = "hide_vpn_icon"
+              private var logFileURL: URL?
+              private var hideVpnIconEnabled: Bool = false
+              private var pathObservation: NSKeyValueObservation?
+              private var pendingReapplyWork: DispatchWorkItem?
+              private let settingsQueue = DispatchQueue(label: "com.follow.clash.tunnel.settings")
+
+              private func homeDir() -> URL? {
+                  FileManager.default
+                      .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
+                      .appendingPathComponent("FlClash", isDirectory: true)
+              }
+
+              private func log(_ message: String) {
+                  let availMB = os_proc_available_memory() / (1024 * 1024)
+                  let line = "[\(ISO8601DateFormatter().string(from: Date()))] [availMem=\(availMB)MB] \(message)\n"
+                  guard let url = logFileURL else { return }
+                  if let data = line.data(using: .utf8) {
+                      if FileManager.default.fileExists(atPath: url.path),
+                         let handle = try? FileHandle(forWritingTo: url) {
+                          _ = try? handle.seekToEnd()
+                          try? handle.write(contentsOf: data)
+                          try? handle.close()
+                      } else {
+                          try? data.write(to: url)
+                      }
+                  }
+              }
+
+              private func buildNetworkSettings(hideVpnIcon: Bool) -> NEPacketTunnelNetworkSettings {
+                  let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "172.19.0.2")
+                  settings.mtu = 1500
+
+                  let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
+                  var excluded: [NEIPv4Route] = [
+                      NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+                      NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+                      NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+                      NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0")
+                  ]
+
+                  if hideVpnIcon {
+                      // Split 0.0.0.0/0 into two /1 routes and explicitly exclude 0.0.0.0/0 so iOS hides the VPN badge.
+                      ipv4.includedRoutes = [
+                          NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+                          NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")
+                      ]
+                      excluded.insert(NEIPv4Route.default(), at: 0)
+                  } else {
+                      ipv4.includedRoutes = [NEIPv4Route.default()]
+                  }
+                  ipv4.excludedRoutes = excluded
+                  settings.ipv4Settings = ipv4
+
+                  let dns = NEDNSSettings(servers: ["172.19.0.2"])
+                  dns.matchDomains = [""]
+                  settings.dnsSettings = dns
+                  return settings
+              }
+
+              private func startPathObserver() {
+                  pathObservation?.invalidate()
+                  pathObservation = observe(\.defaultPath, options: [.new]) { [weak self] _, _ in
+                      guard let self = self, self.hideVpnIconEnabled else { return }
+                      // Re-assert split-route settings after Wi-Fi/Cellular transitions to prevent iOS VPN badge leaks.
+                      self.settingsQueue.async {
+                          self.pendingReapplyWork?.cancel()
+                          let work = DispatchWorkItem { [weak self] in
+                              guard let self = self, self.hideVpnIconEnabled else { return }
+                              let refreshed = self.buildNetworkSettings(hideVpnIcon: true)
+                              self.setTunnelNetworkSettings(refreshed) { err in
+                                  if let err = err {
+                                      self.log("Re-apply hideVpnIcon settings failed: \(err.localizedDescription)")
+                                  }
+                              }
+                          }
+                          self.pendingReapplyWork = work
+                          self.settingsQueue.asyncAfter(deadline: .now() + 0.6, execute: work)
+                      }
+                  }
+              }
+
+              override func startTunnel(
+                  options: [String: NSObject]?,
+                  completionHandler: @escaping (Error?) -> Void
+              ) {
+                  guard let dir = homeDir() else {
+                      completionHandler(NSError(domain: "FlClash", code: 1, userInfo: [
+                          NSLocalizedDescriptionKey: "App Group container not accessible: \(appGroupId)"
+                      ]))
+                      return
+                  }
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  logFileURL = dir.appendingPathComponent("packet_tunnel.log")
+
+                  let optHide = (options?[hideVpnIconKey] as? NSNumber)?.boolValue
+                  let prefHide = UserDefaults(suiteName: appGroupId)?.bool(forKey: hideVpnIconKey) ?? false
+                  hideVpnIconEnabled = optHide ?? prefHide
+                  log("startTunnel invoked, homeDir=\(dir.path), hideVpnIcon=\(hideVpnIconEnabled)")
+
+                  let settings = buildNetworkSettings(hideVpnIcon: hideVpnIconEnabled)
+                  setTunnelNetworkSettings(settings) { [weak self] error in
+                      guard let self = self else { return }
+                      if let error = error {
+                          self.log("setTunnelNetworkSettings failed: \(error.localizedDescription)")
+                          completionHandler(error)
+                          return
+                      }
+
+                      if self.hideVpnIconEnabled {
+                          self.startPathObserver()
+                      }
+
+                      guard let tunFd = self.resolveTunnelFileDescriptor() else {
+                          self.log("Failed to resolve utun file descriptor")
+                          completionHandler(NSError(domain: "FlClash", code: 2, userInfo: [
+                              NSLocalizedDescriptionKey: "Unable to locate utun file descriptor"
+                          ]))
+                          return
+                      }
+                      self.log("Resolved utun fd=\(tunFd)")
+
+                      let initJson = "{\"home-dir\":\"\(dir.path)\",\"version\":16}"
+                      let configPath = dir.appendingPathComponent("config.yaml").path
+                      let setupJson = "{\"config-path\":\"\(configPath)\"}"
+
+                      MobileQuickSetup(initJson, setupJson, TunnelSetupBridge { [weak self] errMsg in
+                          guard let self = self else { return }
+                          if !errMsg.isEmpty {
+                              self.log("QuickSetup error: \(errMsg)")
+                          } else {
+                              self.log("QuickSetup succeeded")
+                          }
+                          let ok = MobileStartTun(
+                              tunFd,
+                              IosTunHandler(),
+                              "gvisor",
+                              "172.19.0.1/30",
+                              "172.19.0.2",
+                              "{\"mtu\":1500}"
+                          )
+                          self.log("MobileStartTun returned \(ok)")
+                          if ok {
+                              completionHandler(nil)
+                          } else {
+                              completionHandler(NSError(domain: "FlClash", code: 3, userInfo: [
+                                  NSLocalizedDescriptionKey: "MobileStartTun failed"
+                              ]))
+                          }
+                      })
+                  }
+              }
+
+              override func stopTunnel(
+                  with reason: NEProviderStopReason,
+                  completionHandler: @escaping () -> Void
+              ) {
+                  log("stopTunnel reason=\(reason.rawValue)")
+                  pathObservation?.invalidate()
+                  pathObservation = nil
+                  pendingReapplyWork?.cancel()
+                  MobileStopTun()
+                  MobileForceGC()
+                  completionHandler()
+              }
+
+              override func handleAppMessage(
+                  _ messageData: Data,
+                  completionHandler: ((Data?) -> Void)?
+              ) {
+                  guard let payload = String(data: messageData, encoding: .utf8) else {
+                      completionHandler?(nil)
+                      return
+                  }
+                  MobileInvokeMethod(payload, TunnelRpcBridge(completion: completionHandler))
+              }
+
+              private func resolveTunnelFileDescriptor() -> Int32? {
+                  if let fd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, fd > 0 {
+                      return fd
+                  }
+                  var buf = [CChar](repeating: 0, count: Int(IFNAMSIZ))
+                  for fd: Int32 in 0..<1024 {
+                      var len = socklen_t(buf.count)
+                      if getsockopt(fd, 2, 2, &buf, &len) == 0 {
+                          let name = String(cString: buf)
+                          if name.hasPrefix("utun") {
+                              return fd
+                          }
+                      }
+                  }
+                  return nil
+              }
+          }
+
+          private final class IosTunHandler: NSObject, MobileTunHandlerProtocol {
+              func protect(_ fd: Int32, ret0_: UnsafeMutablePointer<ObjCBool>?) throws {
+                  ret0_?.pointee = ObjCBool(true)
+              }
+
+              func resolveUid(_ protocol_: Int32, source: String?, target: String?, ret0_: UnsafeMutablePointer<Int32>?) throws {
+                  ret0_?.pointee = -1
+              }
+
+              func resolvePackage(_ uid: Int32, error: NSErrorPointer) -> String {
+                  return ""
+              }
+          }
+
+          private final class TunnelSetupBridge: NSObject, MobileResultHandlerProtocol {
+              private let onDone: (String) -> Void
+              init(onDone: @escaping (String) -> Void) {
+                  self.onDone = onDone
+              }
+              func onResult(_ data: Data?) throws {
+                  let msg = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                  onDone(msg)
+              }
+          }
+
+          private final class TunnelRpcBridge: NSObject, MobileResultHandlerProtocol {
+              private let completion: ((Data?) -> Void)?
+              init(completion: ((Data?) -> Void)?) {
+                  self.completion = completion
+              }
+              func onResult(_ data: Data?) throws {
+                  completion?(data)
+              }
+          }
+          SWIFT
+
+          # 4. Generate minimal LaunchScreen.storyboard for full native iPhone 8 Plus resolution
           cat << 'STORYBOARD' > ios/Runner/LaunchScreen.storyboard
           <?xml version="1.0" encoding="UTF-8"?>
           <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
@@ -243,7 +824,7 @@ jobs:
           </document>
           STORYBOARD
 
-          # 3. Generate borderless opaque (no-alpha) iOS AppIcon from FlClash 1024px icon
+          # 5. Generate borderless opaque (no-alpha) iOS AppIcon from FlClash 1024px icon
           ICON_SRC="macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_1024.png"
           if [ ! -f "$ICON_SRC" ]; then
             ICON_SRC="assets/images/icon.png"
@@ -259,7 +840,6 @@ jobs:
           }
           JSON
 
-          # Crop transparent macOS squircle padding and flatten RGBA -> opaque RGB using CoreGraphics
           swift - "$ICON_SRC" "$ICON_DIR/Icon-1024.png" << 'SWIFT'
           import Foundation
           import AppKit
@@ -270,7 +850,6 @@ jobs:
                 let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
               fatalError("Failed to load icon: \(srcPath)")
           }
-          // Crop inside the macOS rounded-squircle margin (bbox is 78..946 x 92..960)
           let cropRect = CGRect(x: 112, y: 126, width: 800, height: 800)
           let cropped = cg.cropping(to: cropRect) ?? cg
 
@@ -341,7 +920,6 @@ jobs:
             sed -i '' "s|15.0|${MIN_IOS}|g" "$f"
           done
 
-          # Fix static Mobile.xcframework embed=false, AppIcon, bridging header & Runner scheme in ios/project.yml
           python3 - << 'PY'
           with open("ios/project.yml", "r", encoding="utf-8") as f:
               text = f.read()
@@ -367,13 +945,11 @@ jobs:
               f.write(text)
           PY
 
-          # Create Swift-ObjC bridging header & placeholder registrant so XcodeGen includes them
           cat << 'EOF' > ios/Runner/Runner-Bridging-Header.h
           #import "GeneratedPluginRegistrant.h"
           EOF
           touch ios/Runner/GeneratedPluginRegistrant.h ios/Runner/GeneratedPluginRegistrant.m
 
-          # Ensure Flutter AppFrameworkInfo.plist exists for xcode_backend.sh
           if [ ! -f ios/Flutter/AppFrameworkInfo.plist ]; then
             cat << 'PLIST' > ios/Flutter/AppFrameworkInfo.plist
           <?xml version="1.0" encoding="UTF-8"?>
