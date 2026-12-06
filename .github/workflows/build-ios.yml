@@ -34,7 +34,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Setup Rust iOS target & patch rust-toolchain.toml
+      - name: Setup Rust iOS target & fix libc 0.2.190 iOS bug
         run: |
           if ! grep -q "aarch64-apple-ios" plugins/rust_api/rust/rust-toolchain.toml; then
             sed -i '' 's|"aarch64-apple-darwin",|"aarch64-apple-darwin",\
@@ -43,6 +43,8 @@ jobs:
           cat plugins/rust_api/rust/rust-toolchain.toml
           RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
           rustup toolchain install "$RUST_CHANNEL" --target aarch64-apple-ios
+          # libc 0.2.190 accidentally removed iOS dyld bindings; 0.2.191 restores them.
+          cargo +"$RUST_CHANNEL" update --manifest-path plugins/rust_api/rust/Cargo.toml -p libc --precise 0.2.191
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
