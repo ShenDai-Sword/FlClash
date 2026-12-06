@@ -267,7 +267,7 @@ jobs:
             -o ../ios/Frameworks/Mobile.xcframework \
             ./mobile
 
-      - name: Generate Borderless iOS AppIcon, LaunchScreen & Updated Swift Bridges
+      - name: Generate Borderless iOS AppIcon, LaunchScreen & Resign-Safe Swift Bridges
         run: |
           # 1. Fix AppDelegate.swift so UIWindow + FlutterViewController boot cleanly
           cat << 'SWIFT' > ios/Runner/AppDelegate.swift
@@ -301,17 +301,20 @@ jobs:
           }
           SWIFT
 
-          # 2. Update IosServicePlugin.swift with hide_vpn_icon toggle & includeAllNetworks=false
+          # 2. Resign-safe IosServicePlugin.swift:
+          #    - Auto-detects actual PacketTunnel Bundle ID & App Group ID after 3rd-party resigning
+          #    - Never blocks Core init() on VPN permission popup (fixes silent Start button)
+          #    - Shows diagnostic UIAlert if iOS refuses VPN configuration or tunnel launch
           cat << 'SWIFT' > ios/Runner/IosServicePlugin.swift
           import Foundation
+          import UIKit
           import Flutter
           import NetworkExtension
           import Mobile
 
           final class IosServicePlugin: NSObject {
               static let packageName = "com.follow.clash"
-              static let appGroupId = "__APP_GROUP_ID__"
-              static let tunnelBundleId = "__BUNDLE_ID__.PacketTunnel"
+              static let fallbackAppGroupId = "__APP_GROUP_ID__"
               static let hideVpnIconKey = "hide_vpn_icon"
 
               private let serviceChannel: FlutterMethodChannel
@@ -320,6 +323,44 @@ jobs:
               private var lastCommandRevision: Int = 0
               private var statusObserver: NSObjectProtocol?
               private let coreQueue = DispatchQueue(label: "com.follow.clash.ios.core", qos: .userInitiated)
+
+              private lazy var resolvedTunnelBundleId: String = {
+                  if let pluginsURL = Bundle.main.builtInPlugInsURL {
+                      let appexURL = pluginsURL.appendingPathComponent("PacketTunnel.appex")
+                      if let extBundle = Bundle(url: appexURL), let bid = extBundle.bundleIdentifier, !bid.isEmpty {
+                          return bid
+                      }
+                  }
+                  let mainId = Bundle.main.bundleIdentifier ?? "__BUNDLE_ID__"
+                  return "\(mainId).PacketTunnel"
+              }()
+
+              private lazy var resolvedAppGroupId: String = {
+                  // 1. Parse actual com.apple.security.application-groups from embedded.mobileprovision
+                  if let provURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+                     let raw = try? Data(contentsOf: provURL),
+                     let str = String(data: raw, encoding: .isoLatin1),
+                     let start = str.range(of: "<?xml"),
+                     let end = str.range(of: "</plist>"),
+                     let plistData = String(str[start.lowerBound..<end.upperBound]).data(using: .utf8),
+                     let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                     let entitlements = plist["Entitlements"] as? [String: Any],
+                     let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+                      for g in groups where !g.contains("*") {
+                          if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: g) != nil {
+                              return g
+                          }
+                      }
+                  }
+                  // 2. Try group.<mainBundleId> then fallback
+                  let mainId = Bundle.main.bundleIdentifier ?? "__BUNDLE_ID__"
+                  for candidate in ["group.\(mainId)", Self.fallbackAppGroupId] {
+                      if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                          return candidate
+                      }
+                  }
+                  return Self.fallbackAppGroupId
+              }()
 
               init(messenger: FlutterBinaryMessenger) {
                   self.serviceChannel = FlutterMethodChannel(
@@ -362,11 +403,21 @@ jobs:
               }
 
               private func sharedContainerURL() -> URL? {
-                  FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+                  FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedAppGroupId)
               }
 
               private func sharedDefaults() -> UserDefaults? {
-                  UserDefaults(suiteName: Self.appGroupId)
+                  UserDefaults(suiteName: resolvedAppGroupId) ?? UserDefaults.standard
+              }
+
+              private func showAlert(title: String, message: String) {
+                  DispatchQueue.main.async {
+                      guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+                            let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else { return }
+                      let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+                      alert.addAction(UIAlertAction(title: "确定", style: .default))
+                      root.present(alert, animated: true)
+                  }
               }
 
               private func handleServiceCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -384,14 +435,18 @@ jobs:
                       result(true)
 
                   case "init":
-                      loadOrCreateManager { [weak self] error in
-                          if let error = error {
-                              result(error.localizedDescription)
-                              return
+                      // Do NOT call saveToPreferences during app launch; keep Core init non-blocking
+                      // so initProvider always completes and Start button works reliably.
+                      MobileSetEventListener(LocalEventBridge(channel: self.serviceChannel))
+                      NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+                          guard let self = self else { return }
+                          if let existing = managers?.first(where: {
+                              ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == self.resolvedTunnelBundleId
+                          }) {
+                              self.vpnManager = existing
                           }
-                          MobileSetEventListener(LocalEventBridge(channel: self?.serviceChannel))
-                          result("")
                       }
+                      result("")
 
                   case "syncState":
                       if let stateJson = call.arguments as? String,
@@ -467,24 +522,25 @@ jobs:
 
               private func loadOrCreateManager(completion: @escaping (Error?) -> Void) {
                   NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
+                      guard let self = self else { return }
                       if let error = error {
                           completion(error)
                           return
                       }
                       let manager = managers?.first {
-                          ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleId
+                          ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == self.resolvedTunnelBundleId
                       } ?? NETunnelProviderManager()
 
                       let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-                      proto.providerBundleIdentifier = Self.tunnelBundleId
+                      proto.providerBundleIdentifier = self.resolvedTunnelBundleId
                       proto.serverAddress = "FlClash"
                       proto.includeAllNetworks = false
                       if #available(iOS 14.2, *) {
                           proto.excludeLocalNetworks = true
                       }
-                      let hideIcon = self?.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
+                      let hideIcon = self.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
                       proto.providerConfiguration = [
-                          "appGroupId": Self.appGroupId,
+                          "appGroupId": self.resolvedAppGroupId,
                           Self.hideVpnIconKey: hideIcon
                       ]
                       manager.protocolConfiguration = proto
@@ -497,7 +553,7 @@ jobs:
                               return
                           }
                           manager.loadFromPreferences { loadError in
-                              self?.vpnManager = manager
+                              self.vpnManager = manager
                               completion(loadError)
                           }
                       }
@@ -506,18 +562,31 @@ jobs:
 
               private func startTunnel(completion: @escaping (Bool) -> Void) {
                   loadOrCreateManager { [weak self] error in
-                      guard error == nil, let manager = self?.vpnManager else {
+                      guard let self = self else { return }
+                      if let error = error {
+                          self.showAlert(
+                              title: "无法创建 VPN 配置",
+                              message: "\(error.localizedDescription)\n\nExtID: \(self.resolvedTunnelBundleId)\nGroup: \(self.resolvedAppGroupId)"
+                          )
                           completion(false)
                           return
                       }
-                      let hideIcon = self?.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
+                      guard let manager = self.vpnManager else {
+                          completion(false)
+                          return
+                      }
+                      let hideIcon = self.sharedDefaults()?.bool(forKey: Self.hideVpnIconKey) ?? false
                       do {
                           try manager.connection.startVPNTunnel(options: [
-                              "appGroupId": Self.appGroupId as NSObject,
+                              "appGroupId": self.resolvedAppGroupId as NSObject,
                               Self.hideVpnIconKey: NSNumber(value: hideIcon)
                           ])
                           completion(true)
                       } catch {
+                          self.showAlert(
+                              title: "启动 VPN 隧道失败",
+                              message: "\(error.localizedDescription)\n\nExtID: \(self.resolvedTunnelBundleId)\nGroup: \(self.resolvedAppGroupId)"
+                          )
                           completion(false)
                       }
                   }
@@ -554,7 +623,7 @@ jobs:
           }
           SWIFT
 
-          # 3. Update PacketTunnelProvider.swift with anti-leak hide-VPN-icon split routes + path observer
+          # 3. Resign-safe PacketTunnelProvider.swift with dynamic App Group + anti-leak hide-VPN-icon
           cat << 'SWIFT' > ios/PacketTunnel/PacketTunnelProvider.swift
           import Foundation
           import NetworkExtension
@@ -562,17 +631,46 @@ jobs:
           import os
 
           final class PacketTunnelProvider: NEPacketTunnelProvider {
-              private let appGroupId = "__APP_GROUP_ID__"
+              private let fallbackAppGroupId = "__APP_GROUP_ID__"
               private let hideVpnIconKey = "hide_vpn_icon"
+              private var activeAppGroupId: String = "__APP_GROUP_ID__"
               private var logFileURL: URL?
               private var hideVpnIconEnabled: Bool = false
               private var pathObservation: NSKeyValueObservation?
               private var pendingReapplyWork: DispatchWorkItem?
               private let settingsQueue = DispatchQueue(label: "com.follow.clash.tunnel.settings")
 
+              private func resolveAppGroupId(options: [String: NSObject]?) -> String {
+                  if let opt = options?["appGroupId"] as? String, !opt.isEmpty,
+                     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: opt) != nil {
+                      return opt
+                  }
+                  if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+                     let cfg = proto.providerConfiguration?["appGroupId"] as? String, !cfg.isEmpty,
+                     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: cfg) != nil {
+                      return cfg
+                  }
+                  if let provURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+                     let raw = try? Data(contentsOf: provURL),
+                     let str = String(data: raw, encoding: .isoLatin1),
+                     let start = str.range(of: "<?xml"),
+                     let end = str.range(of: "</plist>"),
+                     let plistData = String(str[start.lowerBound..<end.upperBound]).data(using: .utf8),
+                     let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                     let entitlements = plist["Entitlements"] as? [String: Any],
+                     let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+                      for g in groups where !g.contains("*") {
+                          if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: g) != nil {
+                              return g
+                          }
+                      }
+                  }
+                  return fallbackAppGroupId
+              }
+
               private func homeDir() -> URL? {
                   FileManager.default
-                      .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
+                      .containerURL(forSecurityApplicationGroupIdentifier: activeAppGroupId)?
                       .appendingPathComponent("FlClash", isDirectory: true)
               }
 
@@ -605,7 +703,6 @@ jobs:
                   ]
 
                   if hideVpnIcon {
-                      // Split 0.0.0.0/0 into two /1 routes and explicitly exclude 0.0.0.0/0 so iOS hides the VPN badge.
                       ipv4.includedRoutes = [
                           NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
                           NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")
@@ -627,7 +724,6 @@ jobs:
                   pathObservation?.invalidate()
                   pathObservation = observe(\.defaultPath, options: [.new]) { [weak self] _, _ in
                       guard let self = self, self.hideVpnIconEnabled else { return }
-                      // Re-assert split-route settings after Wi-Fi/Cellular transitions to prevent iOS VPN badge leaks.
                       self.settingsQueue.async {
                           self.pendingReapplyWork?.cancel()
                           let work = DispatchWorkItem { [weak self] in
@@ -649,9 +745,10 @@ jobs:
                   options: [String: NSObject]?,
                   completionHandler: @escaping (Error?) -> Void
               ) {
+                  activeAppGroupId = resolveAppGroupId(options: options)
                   guard let dir = homeDir() else {
                       completionHandler(NSError(domain: "FlClash", code: 1, userInfo: [
-                          NSLocalizedDescriptionKey: "App Group container not accessible: \(appGroupId)"
+                          NSLocalizedDescriptionKey: "App Group container not accessible: \(activeAppGroupId)"
                       ]))
                       return
                   }
@@ -659,9 +756,9 @@ jobs:
                   logFileURL = dir.appendingPathComponent("packet_tunnel.log")
 
                   let optHide = (options?[hideVpnIconKey] as? NSNumber)?.boolValue
-                  let prefHide = UserDefaults(suiteName: appGroupId)?.bool(forKey: hideVpnIconKey) ?? false
+                  let prefHide = UserDefaults(suiteName: activeAppGroupId)?.bool(forKey: hideVpnIconKey) ?? false
                   hideVpnIconEnabled = optHide ?? prefHide
-                  log("startTunnel invoked, homeDir=\(dir.path), hideVpnIcon=\(hideVpnIconEnabled)")
+                  log("startTunnel invoked, homeDir=\(dir.path), group=\(activeAppGroupId), hideVpnIcon=\(hideVpnIconEnabled)")
 
                   let settings = buildNetworkSettings(hideVpnIcon: hideVpnIconEnabled)
                   setTunnelNetworkSettings(settings) { [weak self] error in
