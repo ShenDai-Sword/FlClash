@@ -68,38 +68,44 @@ jobs:
           with open(hook_path, "r", encoding="utf-8") as f:
               hook = f.read()
           if "_iosEnvironment(" not in hook:
-              old_block = """      extraCargoEnvironmentVariables: {
-        ..._bindgenEnvironment(input),
-        ..._trimmedPathEnvironment(input),
-      },"""
-              new_block = """      extraCargoEnvironmentVariables: _iosEnvironment(input, {
-        ..._bindgenEnvironment(input),
-        ..._trimmedPathEnvironment(input),
-      }),"""
+              old_block = (
+                  "      extraCargoEnvironmentVariables: {\n"
+                  "        ..._bindgenEnvironment(input),\n"
+                  "        ..._trimmedPathEnvironment(input),\n"
+                  "      },"
+              )
+              new_block = (
+                  "      extraCargoEnvironmentVariables: _iosEnvironment(input, {\n"
+                  "        ..._bindgenEnvironment(input),\n"
+                  "        ..._trimmedPathEnvironment(input),\n"
+                  "      }),"
+              )
               assert old_block in hook, "extraCargoEnvironmentVariables block not found in build.dart"
               hook = hook.replace(old_block, new_block, 1)
-              hook += f"""
-          Map<String, String> _iosEnvironment(
-            BuildInput input,
-            Map<String, String> base,
-          ) {{
-            if (!input.config.buildCodeAssets || input.config.code.targetOS != OS.iOS) {{
-              return base;
-            }}
-            final merged = Map<String, String>.from(base);
-            merged['IPHONEOS_DEPLOYMENT_TARGET'] = '{min_ios}';
-            const rfKey = 'CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS';
-            merged[rfKey] =
-                '${{merged[rfKey] ?? ''}} -C link-arg=-miphoneos-version-min={min_ios}'.trim();
-            for (final k in const [
-              'CFLAGS_aarch64_apple_ios',
-              'CXXFLAGS_aarch64_apple_ios',
-            ]) {{
-              merged[k] = '${{merged[k] ?? ''}} -miphoneos-version-min={min_ios}'.trim();
-            }}
-            return merged;
-          }}
-          """
+              helper_lines = [
+                  "",
+                  "Map<String, String> _iosEnvironment(",
+                  "  BuildInput input,",
+                  "  Map<String, String> base,",
+                  ") {",
+                  "  if (!input.config.buildCodeAssets || input.config.code.targetOS != OS.iOS) {",
+                  "    return base;",
+                  "  }",
+                  "  final merged = Map<String, String>.from(base);",
+                  f"  merged['IPHONEOS_DEPLOYMENT_TARGET'] = '{min_ios}';",
+                  "  const rfKey = 'CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS';",
+                  f"  merged[rfKey] = '${{merged[rfKey] ?? ''}} -C link-arg=-miphoneos-version-min={min_ios}'.trim();",
+                  "  for (final k in const [",
+                  "    'CFLAGS_aarch64_apple_ios',",
+                  "    'CXXFLAGS_aarch64_apple_ios',",
+                  "  ]) {",
+                  f"    merged[k] = '${{merged[k] ?? ''}} -miphoneos-version-min={min_ios}'.trim();",
+                  "  }",
+                  "  return merged;",
+                  "}",
+                  "",
+              ]
+              hook += "\n".join(helper_lines)
               with open(hook_path, "w", encoding="utf-8") as f:
                   f.write(hook)
           PY
