@@ -34,16 +34,22 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Setup Rust iOS target & fix libc 0.2.190 iOS bug
+      - name: Setup Rust iOS target, enable rquickjs bindgen & fix libc 0.2.190
         run: |
+          # 1. Add aarch64-apple-ios to rust-toolchain.toml
           if ! grep -q "aarch64-apple-ios" plugins/rust_api/rust/rust-toolchain.toml; then
             sed -i '' 's|"aarch64-apple-darwin",|"aarch64-apple-darwin",\
             "aarch64-apple-ios",|' plugins/rust_api/rust/rust-toolchain.toml
           fi
-          cat plugins/rust_api/rust/rust-toolchain.toml
+
+          # 2. Enable rquickjs bindgen feature on iOS (no prebuilt aarch64-apple-ios.rs)
+          sed -i '' 's|\[target\.\x27cfg(target_os = "android")\x27\.dependencies\]|[target.\x27cfg(any(target_os = "android", target_os = "ios"))\x27.dependencies]|g' plugins/rust_api/rust/Cargo.toml
+
+          # 3. Install pinned Rust toolchain for aarch64-apple-ios
           RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
           rustup toolchain install "$RUST_CHANNEL" --target aarch64-apple-ios
-          # libc 0.2.190 accidentally removed iOS dyld bindings; 0.2.191 restores them.
+
+          # 4. Upgrade libc 0.2.190 -> 0.2.191 (restores iOS dyld bindings for backtrace)
           cargo +"$RUST_CHANNEL" update --manifest-path plugins/rust_api/rust/Cargo.toml -p libc --precise 0.2.191
 
       - name: Setup Flutter
@@ -78,7 +84,7 @@ jobs:
             -o ../ios/Frameworks/Mobile.xcframework \
             ./mobile
 
-      - name: Apply Bundle ID, App Group, Scheme & Bridging Header
+      - name: Apply Bundle ID, App Group, Scheme & Static Framework Fixes
         run: |
           BUNDLE_ID="${{ inputs.bundle_id }}"
           APP_GROUP="${{ inputs.app_group }}"
@@ -95,6 +101,18 @@ jobs:
             sed -i '' "s|__APP_GROUP_ID__|${APP_GROUP}|g" "$f"
             sed -i '' "s|15.0|${MIN_IOS}|g" "$f"
           done
+
+          # Mobile.xcframework from gomobile is a static framework; do not embed it into Frameworks/
+          python3 - << 'PY'
+          with open("ios/project.yml", "r", encoding="utf-8") as f:
+              text = f.read()
+          text = text.replace(
+              "- framework: Frameworks/Mobile.xcframework\n        embed: true",
+              "- framework: Frameworks/Mobile.xcframework\n        embed: false",
+          )
+          with open("ios/project.yml", "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
 
           # Create Swift-ObjC bridging header & placeholder registrant so XcodeGen includes them
           cat << 'EOF' > ios/Runner/Runner-Bridging-Header.h
@@ -164,6 +182,8 @@ jobs:
 
       - name: Build unsigned Runner.app (with PacketTunnel.appex)
         run: |
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)"
           xcodebuild \
             -workspace ios/Runner.xcworkspace \
             -scheme Runner \
